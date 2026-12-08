@@ -659,6 +659,15 @@ class NavilinkConnect:
                     await self._get_mgpp_device_info()
                 else:
                     await self._get_device_info()
+            elif self._uses_mgpp_protocol() and not all(
+                device.has_dhw_temperature_range() for device in self.devices.values()
+            ):
+                # The DID report is otherwise only requested when the device is
+                # first created; retry it on reconnect until the range arrives.
+                try:
+                    await self._request_mgpp_did()
+                except asyncio.TimeoutError:
+                    _LOGGER.debug("Timed out re-requesting MGPP DID report")
             await self._get_device_status_all(wait_for_response=True)
             self.last_poll = datetime.now()
             self.last_data_received = datetime.now()
@@ -922,12 +931,7 @@ class NavilinkConnect:
             self.devices[1] = MgppDevice(1, channel_info, self, None)
             _LOGGER.debug("Created MGPP device")
 
-        topic = self.topics.mgpp_st_did()
-        payload = self.messages.mgpp_did()
-        session_id = self.get_session_id()
-        payload["sessionID"] = session_id
-        self.response_events[session_id] = asyncio.Event()
-        await self.async_publish(topic=topic, payload=payload, session_id=session_id)
+        await self._request_mgpp_did()
 
         topic = self.topics.mgpp_st()
         payload = self.messages.mgpp_status()
@@ -945,6 +949,15 @@ class NavilinkConnect:
 
         if len(self.devices) == 0:
             raise NoChannelInformation("Unable to get MGPP device information")
+
+    async def _request_mgpp_did(self):
+        """Request the MGPP DID (feature) report, which carries the DHW range."""
+        topic = self.topics.mgpp_st_did()
+        payload = self.messages.mgpp_did()
+        session_id = self.get_session_id()
+        payload["sessionID"] = session_id
+        self.response_events[session_id] = asyncio.Event()
+        await self.async_publish(topic=topic, payload=payload, session_id=session_id)
 
     async def _get_device_info(self):
         """Get channel/device info for legacy devices."""
@@ -1215,10 +1228,18 @@ class NavilinkConnect:
 
         if len(self.devices) > 0:
             device = list(self.devices.values())[0]
-            if hasattr(device, 'did_features'):
-                feature_data = response.get("response", {}).get("feature", {})
+            feature_data = response.get("response", {}).get("feature", {})
+            if hasattr(device, 'did_features') and feature_data:
                 device.did_features = feature_data
                 _LOGGER.debug(f"Stored DID feature data: {feature_data}")
+                if not device.has_dhw_temperature_range():
+                    _LOGGER.warning(
+                        "NaviLink DID report has no DHW temperature range; using defaults"
+                    )
+                # The temperature range is part of the entity's attributes.
+                device.publish_update()
+            elif not feature_data:
+                _LOGGER.warning("NaviLink DID response had no feature data")
 
         if response_event := self.response_events.get(session_id, None):
             response_event.set()
@@ -1540,15 +1561,31 @@ class MgppDevice:
         """Target DHW temperature setting in Celsius."""
         return _decode_half_degree_celsius(self.channel_status.get('dhwTemperatureSetting', 0))
 
+    # Fallback DHW range (half-degree encoding: 35 to 65.5 °C) for when the
+    # DID feature report hasn't arrived or lacks the range, matching the
+    # navilink_api library's defaults. Without it HA would get a 0-0 range.
+    DEFAULT_DHW_TEMPERATURE_MIN_RAW = 70
+    DEFAULT_DHW_TEMPERATURE_MAX_RAW = 131
+
+    def has_dhw_temperature_range(self) -> bool:
+        """Whether the device has reported its DHW temperature range."""
+        return bool(self.did_features.get('dhwTemperatureMin')) and bool(
+            self.did_features.get('dhwTemperatureMax')
+        )
+
     @property
     def dhw_temperature_min(self) -> float:
         """Minimum DHW temperature in Celsius."""
-        return _decode_half_degree_celsius(self.did_features.get('dhwTemperatureMin', 0))
+        if self.has_dhw_temperature_range():
+            return _decode_half_degree_celsius(self.did_features['dhwTemperatureMin'])
+        return _decode_half_degree_celsius(self.DEFAULT_DHW_TEMPERATURE_MIN_RAW)
 
     @property
     def dhw_temperature_max(self) -> float:
         """Maximum DHW temperature in Celsius."""
-        return _decode_half_degree_celsius(self.did_features.get('dhwTemperatureMax', 0))
+        if self.has_dhw_temperature_range():
+            return _decode_half_degree_celsius(self.did_features['dhwTemperatureMax'])
+        return _decode_half_degree_celsius(self.DEFAULT_DHW_TEMPERATURE_MAX_RAW)
 
     # Diagnostic temperature properties - tenth-degree encoding
     @property
