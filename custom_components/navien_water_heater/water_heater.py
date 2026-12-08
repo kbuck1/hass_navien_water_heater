@@ -79,7 +79,7 @@ class NavienWaterHeaterEntity(NavienBaseEntity, WaterHeaterEntity):
         return self._cached_unique_id
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Return the device's native temperature unit.
         
         Legacy devices can be configured for Celsius or Fahrenheit.
@@ -109,7 +109,7 @@ class NavienWaterHeaterEntity(NavienBaseEntity, WaterHeaterEntity):
         return [STATE_OFF, STATE_GAS]
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current hot water temperature."""
         unit_list = self.device.channel_status.get("unitInfo", {}).get("unitStatusList", [])
         if len(unit_list) > 0:
@@ -118,7 +118,7 @@ class NavienWaterHeaterEntity(NavienBaseEntity, WaterHeaterEntity):
             _LOGGER.warning("No channel status information available for " + self.name)
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature we try to reach."""
         return self.device.channel_status.get("DHWSettingTemp", 0)
 

@@ -14,17 +14,18 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[str] = ["water_heater", "sensor", "switch", "binary_sensor", "number"]
 
 
-def _get_disabled_device_identifiers(hass: HomeAssistant) -> set[str]:
-    """Get the set of Navien device identifiers that are disabled in the device registry."""
+def _get_disabled_device_identifiers(hass: HomeAssistant, entry: ConfigEntry) -> set[str]:
+    """Get the identifiers of this entry's Navien devices that are disabled in the device registry."""
     disabled_identifiers = set()
     device_registry = dr.async_get(hass)
-    
-    for device in device_registry.devices.values():
-        # Check if this is a Navien device
+
+    for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+        if device.disabled_by is None:
+            continue
         for domain, identifier in device.identifiers:
-            if domain == DOMAIN and device.disabled_by is not None:
+            if domain == DOMAIN:
                 disabled_identifiers.add(identifier)
-    
+
     return disabled_identifiers
 
 
@@ -34,7 +35,7 @@ def _sync_disabled_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if coordinator is None:
         return
     
-    disabled_identifiers = _get_disabled_device_identifiers(hass)
+    disabled_identifiers = _get_disabled_device_identifiers(hass, entry)
     coordinator.set_disabled_devices(disabled_identifiers)
     _LOGGER.debug(f"Synced disabled devices to coordinator: {disabled_identifiers}")
 

@@ -53,7 +53,7 @@ class NavienWaterHeaterMgppEntity(NavienBaseEntity, WaterHeaterEntity):
         return self._cached_unique_id
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         return UnitOfTemperature.CELSIUS
 
     @property
@@ -89,12 +89,12 @@ class NavienWaterHeaterMgppEntity(NavienBaseEntity, WaterHeaterEntity):
         return [STATE_HEAT_PUMP, STATE_ELECTRIC, STATE_ECO, STATE_HIGH_DEMAND, STATE_OFF]
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Current DHW temperature in Celsius."""
         return self.device.dhw_temperature
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Target DHW temperature in Celsius."""
         return self.device.dhw_temperature_setting
 
