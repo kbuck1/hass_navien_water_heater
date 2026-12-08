@@ -2,6 +2,7 @@ import asyncio
 import enum
 import json
 import logging
+import socket
 import uuid
 from datetime import datetime, timedelta
 import AWSIoTPythonSDK.MQTTLib as mqtt
@@ -352,9 +353,21 @@ class NavilinkConnect:
     # Connection health thresholds
     MAX_CONSECUTIVE_FAILURES = 3
     STALENESS_TIMEOUT_MULTIPLIER = 4
-    
+
     # Gateway reconnection limit
     MAX_GATEWAY_RECONNECT_ATTEMPTS = 3
+
+    # Paho's synchronous connect calls socket.create_connection() without a
+    # timeout by default. Bound TCP connect through the SDK socket-factory API.
+    AWS_IOT_ENDPOINT = "a1t30mldyslmuq-ats.iot.us-east-1.amazonaws.com"
+    AWS_IOT_PORT = 443
+    MQTT_SOCKET_CONNECT_TIMEOUT = 15
+
+    # The returned socket timeout also bounds TLS setup. The SDK's WSS handshake
+    # has a separate 30-second deadline, then CONNACK waits up to 5 seconds.
+    # Leave margin for address fallback during the full synchronous connect.
+    MQTT_CONNECT_TIMEOUT = 90
+    MQTT_DISCONNECT_TIMEOUT = 30
 
     def __init__(self, user_info, device_info, polling_interval=15, aws_cert_path="AmazonRootCA1.pem", 
                  subscribe_all_topics=False, coordinator=None):
@@ -539,7 +552,13 @@ class NavilinkConnect:
                 clientID=self.client_id, protocolType=4, useWebsocket=True, cleanSession=True
             )
             self.client.configureEndpoint(
-                hostName='a1t30mldyslmuq-ats.iot.us-east-1.amazonaws.com', portNumber=443
+                hostName=self.AWS_IOT_ENDPOINT, portNumber=self.AWS_IOT_PORT
+            )
+            self.client.configureSocketFactory(
+                lambda: socket.create_connection(
+                    (self.AWS_IOT_ENDPOINT, self.AWS_IOT_PORT),
+                    timeout=self.MQTT_SOCKET_CONNECT_TIMEOUT,
+                )
             )
             self.client.configureUsernamePassword(username='?SDK=Android&Version=2.16.12', password=None)
             self.client.configureLastWill(
@@ -554,7 +573,18 @@ class NavilinkConnect:
             self.client.configureConnectDisconnectTimeout(5)
             self.client.onOffline = self._on_offline
             self.client.onOnline = self._on_online
-            await self.loop.run_in_executor(None, self.client.connect)
+            try:
+                # Bound the coroutine in addition to the TCP socket timeout.
+                # wait_for cannot stop an already-running executor thread, so
+                # the bounded socket factory above is the primary guard.
+                await asyncio.wait_for(
+                    self.loop.run_in_executor(None, self.client.connect),
+                    timeout=self.MQTT_CONNECT_TIMEOUT,
+                )
+            except asyncio.TimeoutError as err:
+                raise TimeoutError(
+                    f"MQTT connect did not complete within {self.MQTT_CONNECT_TIMEOUT}s"
+                ) from err
             await self._subscribe_to_topics()
             if not len(self.devices):
                 if self._uses_mgpp_protocol():
@@ -669,7 +699,12 @@ class NavilinkConnect:
         if self.client:
             try:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.client.disconnect)
+                # Bound the SDK disconnect: a stuck call must not wedge the
+                # reconnection ladder.
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, self.client.disconnect),
+                    timeout=self.MQTT_DISCONNECT_TIMEOUT,
+                )
                 _LOGGER.debug("MQTT client stopped to prevent SDK auto-reconnect")
             except Exception as e:
                 # Log at debug level since this is expected to sometimes fail
@@ -691,7 +726,7 @@ class NavilinkConnect:
         )
         # Always set shutting_down flag to stop background tasks
         self.shutting_down = shutting_down
-        
+
         # Also set the disconnect event to unblock any waiting tasks
         self.disconnect_event.set()
         
@@ -711,7 +746,12 @@ class NavilinkConnect:
                 # Use asyncio.get_running_loop() instead of stored loop reference
                 # to avoid issues with stale loop references
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.client.disconnect)
+                # Bound the SDK disconnect: a stuck call must not wedge account
+                # reconnection or integration unload.
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, self.client.disconnect),
+                    timeout=self.MQTT_DISCONNECT_TIMEOUT,
+                )
                 _LOGGER.debug("Gateway MQTT client disconnected")
             except Exception as e:
                 _LOGGER.warning(f"Error during MQTT disconnect: {e}")
