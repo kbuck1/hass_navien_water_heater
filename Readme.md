@@ -9,4 +9,4 @@ This fork attempts to implement NWP500 support.
 
 ## Cloud connection recovery
 
-The integration retries cloud connections automatically. TCP connection attempts are bounded, and repeated gateway failures trigger account-level reconnection. Check the Home Assistant logs for `MQTT connect did not complete` or `Websocket Handshake Error` if recovery fails.
+The integration reconnects automatically, backing off from 15 seconds to 5 minutes and logging in again after every third failure in a row. A connection counts as lost when the cloud reports it offline, a request fails, or three polls in a row go unanswered. Each failure is logged as a warning starting `NaviLink gateway`. If setup can't connect, Home Assistant retries it.

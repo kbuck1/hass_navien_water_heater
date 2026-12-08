@@ -4,7 +4,7 @@ import json
 import logging
 import socket
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 import AWSIoTPythonSDK.MQTTLib as mqtt
 import aiohttp
 
@@ -12,6 +12,14 @@ _LOGGER = logging.getLogger(__name__)
 
 
 # Temperature conversion helpers
+def _disconnect_quietly(client):
+    """Disconnect an SDK client, ignoring errors (it may already be closed)."""
+    try:
+        client.disconnect()
+    except Exception as e:
+        _LOGGER.debug(f"Error stopping MQTT client (may be expected): {e}")
+
+
 def _decode_half_degree_celsius(raw: int | float) -> float:
     """Decode half-degree Celsius encoding to actual Celsius.
     
@@ -45,17 +53,19 @@ def _encode_half_degree_celsius(celsius: float) -> int:
 
 
 class NavilinkAccountCoordinator:
-    """Coordinator that manages all gateways for a Navien account."""
+    """Logs in to a Navien account and runs one connection loop per gateway.
+
+    Lifecycle: start() logs in and connects every gateway once, so devices
+    exist before HA creates entities; it raises on any failure and HA retries
+    setup. Each gateway then runs its own supervisor loop (NavilinkConnect.run)
+    that reconnects with backoff. shutdown() cancels those loops.
+    """
 
     # The Navien server.
     NAVIEN_WEB_SERVER = "https://nlus.naviensmartcontrol.com/api/v2"
 
     # Bound REST calls; aiohttp's default total timeout is 5 minutes.
     HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
-
-    # Account-level reconnection settings
-    MAX_ACCOUNT_RECONNECT_BACKOFF = 300  # 5 minutes maximum backoff
-    INITIAL_RECONNECT_BACKOFF = 15  # Start with 15 seconds
 
     def __init__(self, userId, passwd, polling_interval=15, aws_cert_path="AmazonRootCA1.pem"):
         """
@@ -66,7 +76,6 @@ class NavilinkAccountCoordinator:
         :param polling_interval: How often to poll for updates
         :param aws_cert_path: Path to AWS IoT certificate
         """
-        _LOGGER.debug("Initializing NaviLink account coordinator")
         self.userId = userId
         self.passwd = passwd
         self.polling_interval = polling_interval
@@ -75,11 +84,8 @@ class NavilinkAccountCoordinator:
         self.device_info_list = []
         self.gateways = {}  # mac_address -> NavilinkConnect
         self._disabled_devices = set()  # Set of device identifiers that should not be polled
-        self._account_reconnect_attempts = 0
-        self._reconnecting = False
-        self._shutting_down = False
-        self._reconnect_task = None
         self._update_callbacks = {}  # device_identifier -> list of callbacks
+        self._login_lock = asyncio.Lock()
 
     @property
     def devices(self):
@@ -91,14 +97,7 @@ class NavilinkAccountCoordinator:
         return all_devices
 
     def get_device(self, device_identifier):
-        """Get a device by its unique identifier.
-        
-        Args:
-            device_identifier: The unique identifier for the device
-            
-        Returns:
-            The device object, or None if not found
-        """
+        """Get a device by its unique identifier, or None if not found."""
         for gateway in self.gateways.values():
             for device in gateway.devices.values():
                 if device.device_identifier == device_identifier:
@@ -106,35 +105,18 @@ class NavilinkAccountCoordinator:
         return None
 
     def register_update_callback(self, device_identifier, callback):
-        """Register a callback for device updates.
-        
-        Args:
-            device_identifier: The unique identifier for the device
-            callback: The callback function to call on updates
-        """
-        if device_identifier not in self._update_callbacks:
-            self._update_callbacks[device_identifier] = []
-        self._update_callbacks[device_identifier].append(callback)
+        """Register a callback for device updates."""
+        self._update_callbacks.setdefault(device_identifier, []).append(callback)
 
     def deregister_update_callback(self, device_identifier, callback):
-        """Deregister a callback for device updates.
-        
-        Args:
-            device_identifier: The unique identifier for the device
-            callback: The callback function to remove
-        """
-        if device_identifier in self._update_callbacks:
-            try:
-                self._update_callbacks[device_identifier].remove(callback)
-            except ValueError:
-                pass
+        """Deregister a callback for device updates."""
+        try:
+            self._update_callbacks.get(device_identifier, []).remove(callback)
+        except ValueError:
+            pass
 
     def publish_device_update(self, device_identifier):
-        """Notify entities that a device has updated.
-        
-        Args:
-            device_identifier: The unique identifier for the device that updated
-        """
+        """Notify entities that a device has updated."""
         for callback in self._update_callbacks.get(device_identifier, []):
             callback()
 
@@ -179,215 +161,90 @@ class NavilinkAccountCoordinator:
 
                 return self.device_info_list
 
-    async def start(self):
-        """Start the coordinator and all gateway connections."""
-        _LOGGER.debug("Coordinator start() called")
-        if self.polling_interval > 0:
-            # Ensure clean state before starting - disconnect any existing gateways
-            # This handles the case where the integration is reloaded
-            if self.gateways:
-                _LOGGER.debug("Cleaning up existing gateways before starting")
-                await self.disconnect()
-            
-            _LOGGER.debug("Coordinator: logging in")
-            await self.login()
-            _LOGGER.debug(f"Coordinator: login complete, found {len(self.device_info_list)} devices")
-            
-            if not self.device_info_list:
-                raise NoNavienDevices("No Navien devices found with the given credentials")
+    async def relogin(self):
+        """Log in again for fresh AWS credentials, shared by all gateways.
 
-            # Create a NavilinkConnect for each gateway
+        Gateways call this after repeated failures. If several ask at once,
+        only the first logs in; the rest reuse its result.
+        """
+        stale_user_info = self.user_info
+        async with self._login_lock:
+            if self.user_info is not stale_user_info:
+                return
+            await self.login()
+            _LOGGER.info("Logged in to NaviLink again for fresh credentials")
+
+    async def start(self):
+        """Log in, connect every gateway once, then start their supervisor loops."""
+        await self.shutdown()  # Clean state if the integration is reloaded
+        await self.login()
+        if not self.device_info_list:
+            raise NoNavienDevices("No Navien devices found with the given credentials")
+
+        try:
             for device_info in self.device_info_list:
                 mac_address = device_info.get("deviceInfo", {}).get("macAddress", "")
-                if mac_address and mac_address not in self.gateways:
-                    _LOGGER.debug(f"Coordinator: creating gateway for {mac_address}")
-                    gateway = NavilinkConnect(
-                        user_info=self.user_info,
-                        device_info=device_info,
-                        polling_interval=self.polling_interval,
-                        aws_cert_path=self.aws_cert_path,
-                        coordinator=self
-                    )
-                    self.gateways[mac_address] = gateway
-                    _LOGGER.debug(f"Coordinator: starting gateway {mac_address}")
-                    result = await gateway.start()
-                    _LOGGER.debug(f"Coordinator: gateway {mac_address} start returned {result is not None}")
-                    
-                    # If gateway returned None, it triggered account-level reconnection
-                    # Stop processing and let the reconnection handle it
-                    if result is None:
-                        _LOGGER.debug(
-                            f"Gateway {mac_address} triggered account-level reconnection, "
-                            f"stopping coordinator start"
-                        )
-                        return None
-
+                if not mac_address or mac_address in self.gateways:
+                    continue
+                gateway = NavilinkConnect(
+                    device_info=device_info,
+                    polling_interval=self.polling_interval,
+                    aws_cert_path=self.aws_cert_path,
+                    coordinator=self,
+                )
+                self.gateways[mac_address] = gateway
+                await gateway.connect()
             if not self.devices:
                 raise NoNavienDevices("No Navien devices found with the given credentials")
+        except BaseException:
+            await self.shutdown()
+            raise
 
-            _LOGGER.debug(f"Coordinator: start complete with {len(self.devices)} devices")
-            return self.devices
-        else:
-            # Just login for validation purposes
-            return await self.login()
-
-    async def disconnect(self):
-        """Disconnect all gateways and clean up state."""
-        _LOGGER.debug(f"Disconnecting {len(self.gateways)} gateways")
-        for mac_address, gateway in list(self.gateways.items()):
-            _LOGGER.debug(f"Disconnecting gateway {mac_address}")
-            await gateway.disconnect()
-            _LOGGER.debug(f"Gateway {mac_address} disconnected")
-        self.gateways.clear()
-        _LOGGER.debug("All gateways disconnected and cleared")
+        for gateway in self.gateways.values():
+            gateway.start_supervisor()
+        return self.devices
 
     async def shutdown(self):
-        """Stop for good: cancel any pending account reconnection, then disconnect.
-
-        Without this, a reconnection sleeping in its backoff would log in and
-        reconnect after the config entry was unloaded.
-        """
-        self._shutting_down = True
-        task = self._reconnect_task
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            try:
-                await task
-            except BaseException:
-                pass
-        await self.disconnect()
+        """Stop every gateway's loop and MQTT client."""
+        for gateway in list(self.gateways.values()):
+            await gateway.stop()
+        self.gateways.clear()
 
     def is_device_polling_disabled(self, device_identifier):
-        """Check if polling is disabled for a device.
-        
-        Args:
-            device_identifier: The unique identifier for the device (mac_address or mac_address_channel)
-        
-        Returns:
-            True if polling is disabled for this device, False otherwise
-        """
+        """Check if polling is disabled for a device."""
         return device_identifier in self._disabled_devices
 
     def set_device_polling_disabled(self, device_identifier, disabled):
-        """Enable or disable polling for a specific device.
-        
-        Args:
-            device_identifier: The unique identifier for the device
-            disabled: True to disable polling, False to enable polling
-        """
+        """Enable or disable polling for a specific device."""
         if disabled:
             self._disabled_devices.add(device_identifier)
-            _LOGGER.debug(f"Disabled polling for device: {device_identifier}")
         else:
             self._disabled_devices.discard(device_identifier)
-            _LOGGER.debug(f"Enabled polling for device: {device_identifier}")
 
     def set_disabled_devices(self, device_identifiers):
-        """Set the complete set of devices that should not be polled.
-        
-        Args:
-            device_identifiers: Set or list of device identifiers to disable polling for
-        """
+        """Set the complete set of devices that should not be polled."""
         self._disabled_devices = set(device_identifiers)
         _LOGGER.debug(f"Updated disabled devices: {self._disabled_devices}")
 
-    def gateway_reconnect_failed(self, gateway):
-        """Called by a gateway when it has exceeded its reconnection attempts.
-        
-        Triggers an account-level reconnection with exponential backoff.
-        """
-        if self._shutting_down:
-            return
-        _LOGGER.warning(
-            f"Gateway {gateway.mac_address} exceeded reconnection attempts, "
-            f"triggering account-level reconnection"
-        )
-        self._schedule_reconnect()
-
-    def _schedule_reconnect(self):
-        """Start an account reconnection unless one is running or we are shutting down."""
-        if self._shutting_down or self._reconnecting:
-            return
-        # Keep a reference: the event loop only holds weak references to tasks.
-        self._reconnect_task = asyncio.create_task(self._reconnect_account())
-
-    async def _reconnect_account(self):
-        """Perform account-level reconnection with exponential backoff.
-        
-        This performs a complete clean disconnection, destroying all devices
-        and gateways, then reconnects from a clean slate.
-        """
-        if self._reconnecting or self._shutting_down:
-            _LOGGER.debug("Account reconnection already in progress or shutting down, skipping")
-            return
-
-        self._reconnecting = True
-        try:
-            # Calculate exponential backoff
-            backoff = min(
-                self.INITIAL_RECONNECT_BACKOFF * (2 ** self._account_reconnect_attempts),
-                self.MAX_ACCOUNT_RECONNECT_BACKOFF
-            )
-            self._account_reconnect_attempts += 1
-
-            _LOGGER.warning(
-                f"Performing account-level reconnection (attempt {self._account_reconnect_attempts}), "
-                f"waiting {backoff}s before reconnecting"
-            )
-
-            # Clean disconnection - destroy all gateways and their devices
-            _LOGGER.debug("Account reconnection: disconnecting all gateways")
-            await self.disconnect()
-            _LOGGER.debug("Account reconnection: disconnect complete")
-            
-            # Clear account-level state for a clean slate
-            self.user_info = None
-            self.device_info_list = []
-
-            # Wait with exponential backoff before attempting reconnection
-            _LOGGER.debug(f"Account reconnection: sleeping for {backoff}s")
-            await asyncio.sleep(backoff)
-            if self._shutting_down:
-                return
-            _LOGGER.debug("Account reconnection: sleep complete, calling start()")
-
-            # Start fresh - this will login and create all gateways
-            result = await self.start()
-            _LOGGER.debug(f"Account reconnection: start() returned {result is not None}")
-
-            # Check if start() succeeded or triggered another reconnection
-            if result is None:
-                _LOGGER.warning("Account-level reconnection: start() did not complete, retrying")
-                self._reconnecting = False
-                self._schedule_reconnect()
-                return
-
-            # If we get here, reconnection was successful
-            self._account_reconnect_attempts = 0
-            _LOGGER.info("Account-level reconnection successful")
-
-        except asyncio.CancelledError:
-            _LOGGER.warning("Account-level reconnection was cancelled")
-            self._reconnecting = False
-            raise
-        except Exception as e:
-            _LOGGER.error(f"Account-level reconnection failed: {e}", exc_info=True)
-            # Schedule another reconnection attempt
-            self._reconnecting = False
-            self._schedule_reconnect()
-        else:
-            self._reconnecting = False
-
 
 class NavilinkConnect:
-    """Manages connection to a single NaviLink gateway."""
+    """MQTT connection to a single NaviLink gateway, kept up by one supervisor loop.
 
-    # Connection health thresholds
-    MAX_CONSECUTIVE_FAILURES = 3
-    STALENESS_TIMEOUT_MULTIPLIER = 4
+    connect() brings the connection up; run() polls until the connection is
+    lost, then tears it down and reconnects with backoff, logging in again
+    every few failures for fresh credentials. Cancelling run()'s task is the
+    only way it stops. Devices persist across reconnects.
+    """
 
-    # Gateway reconnection limit
-    MAX_GATEWAY_RECONNECT_ATTEMPTS = 3
+    # Consecutive unanswered polls that count as a lost connection.
+    MAX_MISSED_POLLS = 3
+
+    # Reconnect backoff: 15 s, doubling per consecutive failure, up to 5 min.
+    RECONNECT_BACKOFF_INITIAL = 15
+    RECONNECT_BACKOFF_MAX = 300
+
+    # Log in again for fresh AWS credentials after this many consecutive failures.
+    RELOGIN_AFTER_FAILURES = 3
 
     # Paho's synchronous connect calls socket.create_connection() without a
     # timeout by default. Bound TCP connect through the SDK socket-factory API.
@@ -401,19 +258,16 @@ class NavilinkConnect:
     MQTT_CONNECT_TIMEOUT = 90
     MQTT_DISCONNECT_TIMEOUT = 30
 
-    def __init__(self, user_info, device_info, polling_interval=15, aws_cert_path="AmazonRootCA1.pem", 
+    def __init__(self, device_info, polling_interval=15, aws_cert_path="AmazonRootCA1.pem",
                  subscribe_all_topics=False, coordinator=None):
         """
         Construct a new 'NavilinkConnect' object for a single gateway.
 
-        :param user_info: User authentication info from login
         :param device_info: Device info for this gateway
         :param polling_interval: How often to poll for updates
         :param aws_cert_path: Path to AWS IoT certificate
-        :param coordinator: Parent NavilinkAccountCoordinator
+        :param coordinator: Parent NavilinkAccountCoordinator, which holds the login
         """
-        _LOGGER.debug("Initializing NaviLink gateway connection")
-        self.user_info = user_info
         self.device_info = device_info
         self.polling_interval = polling_interval
         self.aws_cert_path = aws_cert_path
@@ -421,22 +275,24 @@ class NavilinkConnect:
         self.coordinator = coordinator
         self.loop = asyncio.get_running_loop()
         self.connected = False
-        self.shutting_down = False
         self.client = None
         self.client_id = ""
         self.topics = None
         self.messages = None
-        self.devices = {}  # Renamed from channels
-        self.disconnect_event = asyncio.Event()
+        self.devices = {}
         self.response_events = {}
         self.client_lock = asyncio.Lock()
-        self.connection_lock = asyncio.Lock()  # Prevents concurrent connection attempts
-        self.last_poll = None
         self.last_data_received = None
-        self.consecutive_poll_failures = 0
-        self.reconnect_attempts = 0
-        self._tasks = set()  # Strong references to background tasks
         self.device_type = int(self.device_info.get("deviceInfo", {}).get("deviceType", 1))
+        self._lost = asyncio.Event()  # Set when the current client goes offline
+        self._connect_future = None  # The SDK connect call, while it runs
+        self._failures = 0  # Consecutive failed connections
+        self._task = None
+
+    @property
+    def user_info(self):
+        """Current login, shared by all gateways through the coordinator."""
+        return self.coordinator.user_info
 
     @property
     def is_mgpp(self) -> bool:
@@ -456,25 +312,6 @@ class NavilinkConnect:
         """Get the device name of this gateway."""
         return self.device_info.get("deviceInfo", {}).get("deviceName", "Unknown")
 
-    def _spawn(self, coro, name=None):
-        """Create a background task and keep a reference until it finishes.
-
-        The event loop only holds weak references to tasks, so an unreferenced
-        task can be garbage-collected before it completes.
-        """
-        task = asyncio.create_task(coro, name=name)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return task
-
-    def _mark_devices_unavailable(self):
-        """Mark the gateway disconnected and tell entities to show unavailable."""
-        was_connected = self.connected
-        self.connected = False
-        if was_connected:
-            for device in self.devices.values():
-                device.publish_update()
-
     def _uses_mgpp_protocol(self):
         """
         Determine if the device uses the MGPP protocol.
@@ -482,179 +319,82 @@ class NavilinkConnect:
         """
         return self.device_type == 52
 
-    async def start(self):
-        """Start the gateway connection."""
-        if self.polling_interval > 0:
-            # Prevent concurrent connection attempts which can create orphaned clients
-            if self.connection_lock.locked():
-                _LOGGER.debug("Connection attempt already in progress, skipping")
-                return None
-            
-            async with self.connection_lock:
-                while not self.connected and not self.shutting_down:
-                    try:
-                        await self._connect_aws_mqtt()
-                    except (NoAccessKey, UnableToConnect, UserNotFound, NoResponseData, NoChannelInformation) as e:
-                        # Fatal errors - don't retry, fail immediately
-                        _LOGGER.error(f"Fatal connection error during start up: {e}")
-                        raise
-                    except Exception as e:
-                        if self.shutting_down:
-                            # disconnect() interrupted the connect; not an error.
-                            await self._stop_mqtt_client()
-                            return None
-                        # Transient errors - track attempts and retry after delay
-                        self.reconnect_attempts += 1
-                        
-                        # Ensure we're in a clean state for retry.
-                        # The MQTT connect() may have succeeded (setting self.connected = True via
-                        # _on_online callback) before a subsequent step failed. Without resetting
-                        # self.connected to False, the while loop would exit after sleeping.
-                        self.connected = False
-                        await self._stop_mqtt_client()
-                        
-                        if self.reconnect_attempts > self.MAX_GATEWAY_RECONNECT_ATTEMPTS:
-                            _LOGGER.error(
-                                f"Gateway {self.mac_address} exceeded max connection attempts "
-                                f"({self.MAX_GATEWAY_RECONNECT_ATTEMPTS}), requesting account-level reconnection"
-                            )
-                            if self.coordinator:
-                                self.coordinator.gateway_reconnect_failed(self)
-                            return None
-                        
-                        _LOGGER.error(
-                            f"Transient connection error during start up: {e} "
-                            f"(attempt {self.reconnect_attempts}/{self.MAX_GATEWAY_RECONNECT_ATTEMPTS})"
-                        )
-                        await asyncio.sleep(15)
-                    else:
-                        if self.shutting_down:
-                            # disconnect() ran while we were connecting; don't
-                            # leave the new client running.
-                            await self._stop_mqtt_client()
-                            return None
-                        self._spawn(self._start(), name="Navien gateway session")
-                        if len(self.devices) > 0:
-                            return self.devices
-                        else:
-                            raise NoNavienDevices("No Navien devices found for this gateway")
+    # --- Lifecycle -------------------------------------------------------
 
-    async def _start(self):
-        if not self.shutting_down:
-            tasks = [
-                asyncio.create_task(self._poll_mqtt_server(), name="Poll MQTT Server"),
-                asyncio.create_task(self._server_connection_lost(), name="Connection Lost Event"),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-            for task in done:
-                name = task.get_name()
-                try:
-                    task.result()
-                except Exception as e:
-                    _LOGGER.error(f"{name}: {type(e).__name__}: {e}")
-            for task in pending:
-                task.cancel()
-            if not self.shutting_down:
-                self.reconnect_attempts += 1
-                
-                # Check if we've exceeded gateway-level reconnection attempts
-                if self.reconnect_attempts > self.MAX_GATEWAY_RECONNECT_ATTEMPTS:
-                    _LOGGER.error(
-                        f"Gateway {self.mac_address} exceeded max reconnection attempts "
-                        f"({self.MAX_GATEWAY_RECONNECT_ATTEMPTS}), requesting account-level reconnection"
-                    )
-                    if self.coordinator:
-                        self.coordinator.gateway_reconnect_failed(self)
-                    return
-                
-                _LOGGER.warning(
-                    f"Connection to AWS IOT Navilink server reset, reconnecting in 15 seconds "
-                    f"(attempt {self.reconnect_attempts}/{self.MAX_GATEWAY_RECONNECT_ATTEMPTS})"
-                )
-                self._mark_devices_unavailable()
-                self.consecutive_poll_failures = 0
-                self.last_data_received = None
-                
-                # Explicitly disconnect the MQTT client to stop the SDK's background thread
-                # from attempting its own auto-reconnection (which would cause uncaught exceptions
-                # in the SDK's _thread_main if it fails - this is an upstream SDK bug)
-                await self._stop_mqtt_client()
-                
-                await asyncio.sleep(15)
-                self._spawn(self.start(), name="Navien gateway reconnect")
+    def start_supervisor(self):
+        """Start the supervisor loop. connect() must have succeeded first."""
+        self._task = asyncio.create_task(self.run(), name=f"Navien gateway {self.mac_address}")
 
-    async def _connect_aws_mqtt(self):
-        # IMPORTANT: Stop any existing client BEFORE creating a new one.
-        # This prevents orphaned clients that could still receive data and
-        # trigger spurious disconnect events via their registered callbacks.
-        if self.client is not None:
-            _LOGGER.debug("Stopping existing MQTT client before creating new connection")
-            await self._stop_mqtt_client()
-        
-        self.client_id = str(uuid.uuid4())
-        if self._uses_mgpp_protocol():
-            self.topics = MgppTopics(self.user_info, self.device_info, self.client_id)
-            self.messages = MgppMessages(self.device_info, self.client_id, self.topics)
-        else:
-            self.topics = Topics(self.user_info, self.device_info, self.client_id)
-            self.messages = Messages(self.device_info, self.client_id, self.topics)
-        
-        accessKeyId = self.user_info.get("token", {}).get("accessKeyId", None)
-        secretKey = self.user_info.get("token", {}).get("secretKey", None)
-        sessionToken = self.user_info.get("token", {}).get("sessionToken", None)
-
-        if accessKeyId and secretKey and sessionToken:
-            # Clear any stale disconnect events before creating new connection.
-            # This prevents orphaned clients' callbacks from triggering reconnection
-            # for the new connection.
-            self.disconnect_event.clear()
-            
-            self.client = mqtt.AWSIoTMQTTClient(
-                clientID=self.client_id, protocolType=4, useWebsocket=True, cleanSession=True
-            )
-            self.client.configureEndpoint(
-                hostName=self.AWS_IOT_ENDPOINT, portNumber=self.AWS_IOT_PORT
-            )
-            self.client.configureSocketFactory(
-                lambda: socket.create_connection(
-                    (self.AWS_IOT_ENDPOINT, self.AWS_IOT_PORT),
-                    timeout=self.MQTT_SOCKET_CONNECT_TIMEOUT,
-                )
-            )
-            self.client.configureUsernamePassword(username='?SDK=Android&Version=2.16.12', password=None)
-            self.client.configureLastWill(
-                topic=self.topics.app_connection(),
-                payload=json.dumps(self.messages.last_will(), separators=(',', ':')),
-                QoS=1, retain=False
-            )
-            await self.loop.run_in_executor(None, self.client.configureCredentials, self.aws_cert_path)
-            self.client.configureIAMCredentials(
-                AWSAccessKeyID=accessKeyId, AWSSecretAccessKey=secretKey, AWSSessionToken=sessionToken
-            )
-            self.client.configureConnectDisconnectTimeout(5)
-            # Bind the callbacks to this client so a replaced client's late
-            # events are ignored.
-            client = self.client
-            client.onOffline = lambda: self._on_offline(client)
-            client.onOnline = lambda: self._on_online(client)
+    async def stop(self):
+        """Stop the supervisor loop and the MQTT client."""
+        task, self._task = self._task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
             try:
-                # Bound the coroutine in addition to the TCP socket timeout.
-                # wait_for cannot stop an already-running executor thread, so
-                # the bounded socket factory above is the primary guard.
+                await task
+            except BaseException:
+                pass
+        self._set_connected(False)
+        await self._stop_client()
+
+    async def run(self):
+        """Supervisor loop: poll while connected, reconnect with backoff when not."""
+        while True:
+            try:
+                if not self.connected:
+                    await self.connect()
+                await self._poll_until_lost()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                self._failures += 1
+                _LOGGER.warning(
+                    f"NaviLink gateway {self.mac_address}: {type(err).__name__}: {err} "
+                    f"(failure {self._failures})"
+                )
+            self._set_connected(False)
+            await self._stop_client()
+
+            if self._failures and self._failures % self.RELOGIN_AFTER_FAILURES == 0:
+                try:
+                    await self.coordinator.relogin()
+                except Exception as err:
+                    _LOGGER.warning(f"NaviLink login failed: {err}")
+
+            backoff = min(
+                self.RECONNECT_BACKOFF_INITIAL * 2 ** max(self._failures - 1, 0),
+                self.RECONNECT_BACKOFF_MAX,
+            )
+            _LOGGER.info(f"Reconnecting to NaviLink gateway {self.mac_address} in {backoff}s")
+            await asyncio.sleep(backoff)
+
+    async def connect(self):
+        """Connect, subscribe and fetch device info and status.
+
+        On any failure, or if cancelled, the client is stopped and the error is
+        raised; the caller decides whether to retry.
+        """
+        await self._stop_client()
+        self._lost = asyncio.Event()
+        # Building the client reads the CA certificate file: keep it off the loop.
+        self.client = await self.loop.run_in_executor(None, self._create_client)
+        try:
+            # Shield the SDK call so a timeout or cancellation leaves the future
+            # pending, and _stop_client() can disconnect once it returns:
+            # the executor thread can't be interrupted.
+            self._connect_future = self.loop.run_in_executor(None, self.client.connect)
+            try:
                 await asyncio.wait_for(
-                    self.loop.run_in_executor(None, self.client.connect),
-                    timeout=self.MQTT_CONNECT_TIMEOUT,
+                    asyncio.shield(self._connect_future), timeout=self.MQTT_CONNECT_TIMEOUT
                 )
             except asyncio.TimeoutError as err:
                 raise TimeoutError(
                     f"MQTT connect did not complete within {self.MQTT_CONNECT_TIMEOUT}s"
                 ) from err
-            if self.client is not client:
-                # disconnect() stopped this client while it was connecting.
-                await self._disconnect_client(client)
-                raise DisconnectEvent("MQTT client was stopped while connecting")
+            self._connect_future = None
+
             await self._subscribe_to_topics()
-            if not len(self.devices):
+            if not self.devices:
                 if self._uses_mgpp_protocol():
                     await self._get_mgpp_device_info()
                 else:
@@ -669,178 +409,122 @@ class NavilinkConnect:
                 except asyncio.TimeoutError:
                     _LOGGER.debug("Timed out re-requesting MGPP DID report")
             await self._get_device_status_all(wait_for_response=True)
-            self.last_poll = datetime.now()
-            self.last_data_received = datetime.now()
-            self.consecutive_poll_failures = 0
-            # Note: reconnect_attempts is NOT reset here - only after the connection
-            # proves stable through successful polling. This prevents infinite
-            # reconnection loops when the connection is briefly established but
-            # immediately drops.
+        except BaseException:
+            await self._stop_client()
+            raise
+        self._set_connected(True)
+
+    async def _poll_until_lost(self):
+        """Poll every polling_interval; raise when the connection is lost."""
+        missed = 0
+        while True:
+            try:
+                async with asyncio.timeout(self.polling_interval):
+                    await self._lost.wait()
+            except TimeoutError:
+                pass
+            else:
+                raise DisconnectEvent("MQTT client went offline")
+
+            if all(
+                self.coordinator.is_device_polling_disabled(device.device_identifier)
+                for device in self.devices.values()
+            ):
+                continue
+
+            try:
+                await self._get_device_status_all(wait_for_response=True)
+            except asyncio.TimeoutError:
+                missed += 1
+                _LOGGER.debug(f"Poll unanswered ({missed}/{self.MAX_MISSED_POLLS})")
+                if missed >= self.MAX_MISSED_POLLS:
+                    raise StaleConnectionError(f"{missed} polls in a row went unanswered")
+            else:
+                missed = 0
+                self._failures = 0  # The connection has proven itself
+
+    def _set_connected(self, connected):
+        """Record connection state and tell entities when availability changes."""
+        if self.connected == connected:
+            return
+        self.connected = connected
+        for device in self.devices.values():
+            device.publish_update()
+
+    # --- MQTT client -----------------------------------------------------
+
+    def _create_client(self):
+        """Build and configure a new SDK client. Runs in an executor thread."""
+        self.client_id = str(uuid.uuid4())
+        if self._uses_mgpp_protocol():
+            self.topics = MgppTopics(self.user_info, self.device_info, self.client_id)
+            self.messages = MgppMessages(self.device_info, self.client_id, self.topics)
         else:
+            self.topics = Topics(self.user_info, self.device_info, self.client_id)
+            self.messages = Messages(self.device_info, self.client_id, self.topics)
+
+        token = self.user_info.get("token", {})
+        access_key_id = token.get("accessKeyId")
+        secret_key = token.get("secretKey")
+        session_token = token.get("sessionToken")
+        if not (access_key_id and secret_key and session_token):
             raise NoAccessKey("Missing Access key, Secret key, or Session token")
 
-    async def _poll_mqtt_server(self):
-        time_delta = 0
-        while self.connected and not self.shutting_down:
-            if time_delta < self.polling_interval:
-                interval = self.polling_interval - time_delta
-            else:
-                interval = 0.1
-            await asyncio.sleep(interval)
-
-            if self._is_connection_stale():
-                _LOGGER.warning("Connection appears stale - no data received recently, triggering reconnection")
-                raise StaleConnectionError("No data received within staleness timeout")
-
-            pre_poll = datetime.now()
-            if not self.client_lock.locked():
-                # Check if all devices are disabled - skip polling entirely
-                all_disabled = all(
-                    self.coordinator and self.coordinator.is_device_polling_disabled(device.device_identifier)
-                    for device in self.devices.values()
-                ) if self.devices else False
-                
-                if all_disabled:
-                    _LOGGER.debug("All devices for this gateway are disabled, skipping poll")
-                else:
-                    poll_successful = await self._get_device_status_all_with_tracking()
-                    if not poll_successful:
-                        self.consecutive_poll_failures += 1
-                        _LOGGER.warning(
-                            f"Poll failed, consecutive failures: {self.consecutive_poll_failures}/{self.MAX_CONSECUTIVE_FAILURES}"
-                        )
-                        if self.consecutive_poll_failures >= self.MAX_CONSECUTIVE_FAILURES:
-                            _LOGGER.error("Too many consecutive poll failures, triggering reconnection")
-                            raise StaleConnectionError("Too many consecutive poll failures")
-                    else:
-                        if self.consecutive_poll_failures > 0:
-                            _LOGGER.debug(
-                                f"Poll succeeded after {self.consecutive_poll_failures} failures, resetting counter"
-                            )
-                        self.consecutive_poll_failures = 0
-                        # Reset reconnect attempts on successful poll - this proves
-                        # the connection is actually stable, not just briefly established
-                        if self.reconnect_attempts > 0:
-                            _LOGGER.debug(
-                                f"Connection stable after {self.reconnect_attempts} reconnection attempts, resetting counter"
-                            )
-                            self.reconnect_attempts = 0
-                    for device_num, device in self.devices.items():
-                        _LOGGER.debug(f"Device {device_num} status after polling: {device.channel_status}")
-            self.last_poll = datetime.now()
-            time_delta = (self.last_poll - pre_poll).total_seconds()
-        if not self.shutting_down:
-            raise PollingError("Polling of AWS IOT Navilink server completed")
-
-    def _is_connection_stale(self):
-        """Check if the connection appears stale based on last data received."""
-        if self.last_data_received is None:
-            return False
-
-        staleness_timeout = timedelta(seconds=self.polling_interval * self.STALENESS_TIMEOUT_MULTIPLIER)
-        time_since_data = datetime.now() - self.last_data_received
-
-        if time_since_data > staleness_timeout:
-            _LOGGER.debug(
-                f"Data staleness check: last data {time_since_data.total_seconds():.1f}s ago, "
-                f"timeout is {staleness_timeout.total_seconds():.1f}s"
-            )
-            return True
-        return False
-
-    async def _get_device_status_all_with_tracking(self):
-        """Poll for device status and track if responses are received."""
-        try:
-            await self._get_device_status_all(wait_for_response=True)
-            return True
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Poll request timed out waiting for response")
-            return False
-        except Exception as e:
-            _LOGGER.debug(f"Poll request failed: {e}")
-            return False
-
-    async def _server_connection_lost(self):
-        await self.disconnect_event.wait()
-        self.disconnect_event.clear()
-        raise DisconnectEvent("Disconnected from Navilink server...")
-
-    async def _stop_mqtt_client(self):
-        """Stop the MQTT client to prevent SDK's background thread from auto-reconnecting.
-        
-        This method is called before reconnection to ensure the SDK's background thread
-        is stopped. The AWSIoTPythonSDK has a bug where exceptions during auto-reconnection
-        in its _thread_main are not caught, causing "Uncaught thread exception" errors.
-        By explicitly disconnecting the client, we stop the SDK's loop_forever() thread.
-        """
-        client = self.client
-        if client:
-            # Clear the reference first so the client's late callbacks are
-            # ignored and a fresh client is created on reconnect.
-            self.client = None
-            await self._disconnect_client(client)
-
-    async def _disconnect_client(self, client):
-        """Disconnect an SDK client, bounded so a stuck call can't wedge reconnection."""
-        try:
-            await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, client.disconnect),
-                timeout=self.MQTT_DISCONNECT_TIMEOUT,
-            )
-            _LOGGER.debug("MQTT client stopped to prevent SDK auto-reconnect")
-        except Exception as e:
-            # Log at debug level since this is expected to sometimes fail
-            # (e.g., if the connection is already fully closed)
-            _LOGGER.debug(f"Error stopping MQTT client (may be expected): {e}")
-
-    async def disconnect(self, shutting_down=True):
-        """Disconnect the gateway and stop all background tasks.
-        
-        Args:
-            shutting_down: If True, prevents reconnection attempts.
-        """
-        _LOGGER.debug(
-            f"Gateway disconnect called: shutting_down={shutting_down}, "
-            f"client={self.client is not None}, connected={self.connected}"
+        client = mqtt.AWSIoTMQTTClient(
+            clientID=self.client_id, protocolType=4, useWebsocket=True, cleanSession=True
         )
-        # Always set shutting_down flag to stop background tasks
-        self.shutting_down = shutting_down
-
-        # Also set the disconnect event to unblock any waiting tasks
-        self.disconnect_event.set()
-        
-        # Mark as disconnected and notify entities that devices are now
-        # unavailable. This must happen BEFORE we disconnect the MQTT client so
-        # entities can update their state in Home Assistant.
-        was_connected = self.connected
-        self._mark_devices_unavailable()
-
-        if shutting_down:
-            # Stop the client even if it never came online (for example, while
-            # a connect is still in progress), so the SDK's thread can't keep
-            # reconnecting after unload.
-            await self._stop_mqtt_client()
-        elif self.client and was_connected:
-            # Keep the client reference: the reconnect path stops it again.
-            await self._disconnect_client(self.client)
-
-    def _on_online(self, client):
-        # Called from the SDK's thread. A plain attribute write is safe, and it
-        # must not be deferred: start() relies on it once connect() returns.
-        if client is self.client:
-            self.connected = True
+        client.configureEndpoint(hostName=self.AWS_IOT_ENDPOINT, portNumber=self.AWS_IOT_PORT)
+        client.configureSocketFactory(
+            lambda: socket.create_connection(
+                (self.AWS_IOT_ENDPOINT, self.AWS_IOT_PORT),
+                timeout=self.MQTT_SOCKET_CONNECT_TIMEOUT,
+            )
+        )
+        client.configureUsernamePassword(username='?SDK=Android&Version=2.16.12', password=None)
+        client.configureLastWill(
+            topic=self.topics.app_connection(),
+            payload=json.dumps(self.messages.last_will(), separators=(',', ':')),
+            QoS=1, retain=False
+        )
+        client.configureCredentials(self.aws_cert_path)
+        client.configureIAMCredentials(
+            AWSAccessKeyID=access_key_id, AWSSecretAccessKey=secret_key, AWSSessionToken=session_token
+        )
+        client.configureConnectDisconnectTimeout(5)
+        # Called from the SDK's thread. Bound to this client so a replaced
+        # client's late events are ignored.
+        client.onOffline = lambda: self.loop.call_soon_threadsafe(self._on_offline, client)
+        return client
 
     def _on_offline(self, client):
-        # Called from the SDK's thread; asyncio.Event is not thread-safe.
-        self.loop.call_soon_threadsafe(self._handle_offline, client)
+        if client is self.client:
+            self._lost.set()
 
-    def _handle_offline(self, client):
-        if client is self.client and not self.shutting_down:
-            self.disconnect_event.set()
+    async def _stop_client(self):
+        """Disconnect and drop the current client.
+
+        The SDK would otherwise keep reconnecting on its own thread. If its
+        connect call is still running, disconnect once it returns instead.
+        """
+        client, self.client = self.client, None
+        connect_future, self._connect_future = self._connect_future, None
+        if client is None:
+            return
+        if connect_future is not None and not connect_future.done():
+            connect_future.add_done_callback(
+                lambda _: self.loop.run_in_executor(None, _disconnect_quietly, client)
+            )
+            return
+        try:
+            await asyncio.wait_for(
+                self.loop.run_in_executor(None, _disconnect_quietly, client),
+                timeout=self.MQTT_DISCONNECT_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.debug("Timed out disconnecting MQTT client")
 
     async def async_subscribe(self, topic, QoS=1, callback=None):
-        """Subscribe to a topic. Only used while connecting, so errors propagate
-        to start(), which cleans up the client and retries."""
+        """Subscribe to a topic. Errors propagate to connect()."""
         _LOGGER.debug("Subscribing to " + topic)
         client = self.client
 
@@ -851,36 +535,34 @@ class NavilinkConnect:
             await self.loop.run_in_executor(None, subscribe)
 
     async def async_publish(self, topic, payload, QoS=1, session_id=""):
+        """Publish, then wait up to polling_interval for the response if session_id is set.
+
+        Raises asyncio.TimeoutError if no response arrives. Any other failure
+        means the connection is broken: it wakes the supervisor and raises.
+        """
+        response_event = self.response_events.get(session_id) if session_id else None
         try:
-            def publish():
-                self.client.publish(topic=topic, payload=json.dumps(payload, separators=(',', ':')), QoS=QoS)
-
-            async with self.client_lock:
-                await self.loop.run_in_executor(None, publish)
-
-            if response_event := self.response_events.get(session_id, None):
+            client = self.client
+            if client is None:
+                raise DisconnectEvent("Not connected to NaviLink")
+            message = json.dumps(payload, separators=(',', ':'))
+            try:
+                async with self.client_lock:
+                    await self.loop.run_in_executor(
+                        None, lambda: client.publish(topic=topic, payload=message, QoS=QoS)
+                    )
+            except Exception as err:
+                if client is self.client:
+                    self._lost.set()
+                raise DisconnectEvent(f"Publish failed: {err}") from err
+            if response_event is not None:
                 try:
                     await asyncio.wait_for(response_event.wait(), timeout=self.polling_interval)
-                except asyncio.TimeoutError:
-                    _LOGGER.debug(f"Timeout waiting for response to session {session_id}")
-                    response_event.clear()
-                    self.response_events.pop(session_id, None)
-                    raise
-                except Exception as e:
-                    _LOGGER.debug(f"Error waiting for response: {e}")
-                    response_event.clear()
-                    self.response_events.pop(session_id, None)
-                    raise
-                response_event.clear()
+                except asyncio.TimeoutError as err:
+                    raise asyncio.TimeoutError(f"No response on {topic}") from err
+        finally:
+            if session_id:
                 self.response_events.pop(session_id, None)
-        except asyncio.TimeoutError:
-            raise
-        except Exception as e:
-            _LOGGER.debug(f"Error occurred in async_publish: {e}")
-            if response_event := self.response_events.get(session_id, None):
-                response_event.clear()
-                self.response_events.pop(session_id, None)
-            await self.disconnect(shutting_down=False)
 
     async def _subscribe_to_topics(self):
         if self._uses_mgpp_protocol():
@@ -2276,10 +1958,6 @@ class NoNavienDevices(Exception):
 
 class NoResponseData(Exception):
     """No Data in Response"""
-
-
-class PollingError(Exception):
-    """Error during polling"""
 
 
 class DisconnectEvent(Exception):

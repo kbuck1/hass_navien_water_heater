@@ -84,18 +84,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # ConfigEntryNotReady makes HA retry setup with backoff; any other
     # exception would leave the entry failed until a manual reload.
     try:
-        devices = await coordinator.start()
+        await coordinator.start()
     except UserNotFound as err:
         await _abandon_setup(hass, entry, coordinator)
         raise ConfigEntryError(f"NaviLink login failed: {err}") from err
     except Exception as err:
         await _abandon_setup(hass, entry, coordinator)
         raise ConfigEntryNotReady(f"Unable to connect to NaviLink: {err}") from err
-    if devices is None:
-        # A gateway gave up and scheduled an account reconnection; let HA's
-        # retry handle it instead, so entities are created once it connects.
-        await _abandon_setup(hass, entry, coordinator)
-        raise ConfigEntryNotReady("NaviLink gateway connection failed")
     
     # Forward setup to all platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -119,7 +114,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _abandon_setup(hass: HomeAssistant, entry: ConfigEntry, coordinator) -> None:
-    """Stop a coordinator whose setup failed, so nothing reconnects behind HA's retry."""
+    """Drop a coordinator whose setup failed; HA retries with a new one."""
     await coordinator.shutdown()
     hass.data[DOMAIN].pop(entry.entry_id, None)
 
