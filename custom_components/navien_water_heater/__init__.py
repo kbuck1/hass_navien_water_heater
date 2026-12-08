@@ -2,8 +2,9 @@
 from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
-from .navien_api import NavilinkAccountCoordinator
+from .navien_api import NavilinkAccountCoordinator, UserNotFound
 from .const import DOMAIN
 import logging
 import os
@@ -79,8 +80,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Store coordinator in hass data
     hass.data[DOMAIN][entry.entry_id] = coordinator
     
-    # Start the coordinator (connects to all gateways)
-    await coordinator.start()
+    # Start the coordinator (connects to all gateways). Raising
+    # ConfigEntryNotReady makes HA retry setup with backoff; any other
+    # exception would leave the entry failed until a manual reload.
+    try:
+        devices = await coordinator.start()
+    except UserNotFound as err:
+        await _abandon_setup(hass, entry, coordinator)
+        raise ConfigEntryError(f"NaviLink login failed: {err}") from err
+    except Exception as err:
+        await _abandon_setup(hass, entry, coordinator)
+        raise ConfigEntryNotReady(f"Unable to connect to NaviLink: {err}") from err
+    if devices is None:
+        # A gateway gave up and scheduled an account reconnection; let HA's
+        # retry handle it instead, so entities are created once it connects.
+        await _abandon_setup(hass, entry, coordinator)
+        raise ConfigEntryNotReady("NaviLink gateway connection failed")
     
     # Forward setup to all platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -103,10 +118,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def _abandon_setup(hass: HomeAssistant, entry: ConfigEntry, coordinator) -> None:
+    """Stop a coordinator whose setup failed, so nothing reconnects behind HA's retry."""
+    await coordinator.shutdown()
+    hass.data[DOMAIN].pop(entry.entry_id, None)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    await coordinator.disconnect()
+    await coordinator.shutdown()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id)
